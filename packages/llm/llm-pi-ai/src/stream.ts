@@ -78,6 +78,15 @@ function classifyPiAiError(message: string, status?: number, rawStopReason?: str
   // renders `<provider> API error (<status>): <body>` and Gemini renders the
   // JSON body alone, so a reported status replaces the scan of quoted bodies.
   const statusSource = status === undefined ? LEADING_HTTP_STATUS.exec(message)?.[0] ?? message : String(status)
+  // An OpenCode-routed gateway rejects an over-window request while streaming
+  // with 400 and an empty body, so the SDK can only render
+  // `400 status code (no body)`. There is no provider text left to match, but
+  // on this gateway that shape is an over-window rejection: classifying it as
+  // a context overflow lets compaction reduce the request and retry, where the
+  // generic 400 branch below would end the turn with no recovery.
+  if (/\b400\b/.test(statusSource) && /status code\s*\(\s*no body\s*\)/i.test(message)) {
+    return CONTEXT_WINDOW_EXCEEDED_CODE
+  }
   if (/\b(?:401|403)\b/.test(statusSource)) return 'AUTH'
   if (isQuotaExceededError(message)) return QUOTA_EXCEEDED_CODE
   if (/\b429\b/.test(statusSource) || /rate.?limit/i.test(message)) return 'RATE_LIMIT'
