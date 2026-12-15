@@ -72,7 +72,7 @@ if ($LASTEXITCODE -eq 0 -and $counts) {
     Add-Check 'fork' "本地 $branch 与 fork 一致" 'OK' '双向零差异'
   }
   elseif ($ahead -gt 0 -and $behind -gt 0) {
-    Add-Check 'fork' '本地与 fork 已分叉' 'FAIL' "本地领先 $ahead 条、落后 $behind 条 —— 需要人工决定合并方向，别直接 push"
+    Add-Check 'fork' '本地与 fork 已分叉' 'FAIL' "本地领先 $ahead 条、落后 $behind 条 —— 若是 rebase/重写历史后的正常状态，确认后执行 git push --force-with-lease mine/$branch；否则先人工确认合并方向"
   }
   elseif ($ahead -gt 0) {
     Add-Check 'fork' '有未推送的提交' 'WARN' "本地领先 $ahead 条 —— git push mine $branch"
@@ -136,9 +136,13 @@ else {
     $cmdArgs = @('vitest', 'run') + $group.Specs
     $out = (& pnpm @cmdArgs 2>&1 | Out-String)
     $code = $LASTEXITCODE
+    # On a real TTY vitest colorizes its summary; strip ANSI escapes before
+    # parsing or the report says "0 passed" even when the suite is green.
+    $esc = [char]27
+    $cleanOut = [regex]::Replace($out, [regex]::Escape($esc) + '\[[0-9;]*[A-Za-z]', '')
 
-    $passed = ([regex]::Match($out, 'Tests\s+(?:\d+ failed \| )?(\d+) passed')).Groups[1].Value
-    $failed = ([regex]::Match($out, 'Tests\s+(\d+) failed')).Groups[1].Value
+    $passed = ([regex]::Match($cleanOut, 'Tests\s+(?:\d+ failed \| )?(\d+) passed')).Groups[1].Value
+    $failed = ([regex]::Match($cleanOut, 'Tests\s+(\d+) failed')).Groups[1].Value
     if (-not $passed) { $passed = '0' }
     if (-not $failed) { $failed = '0' }
 

@@ -134,6 +134,7 @@ pnpm install && pnpm run clean && pnpm run build   # 4. 装依赖 + 清旧产物
 pwsh -NoProfile -File local\fix-030.ps1            # 5. 0.2.2 → 0.3.0 的 profile 迁移（幂等）
 local\doctor.cmd                  # 6. 体检，最后一行 FAIL 必须是 0
 deepseek web                      # 7. 启动验证（体检绿 ≠ 真能跑）
+git push --force-with-lease mine my-custom-020   # 8. 推给 fork（历史重写后必须带 lease；lefthook 会跑 typecheck）
 ```
 
 每一条在干什么：
