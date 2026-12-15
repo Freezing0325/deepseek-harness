@@ -1,0 +1,25 @@
+{
+  "name": "dsh-profile-web020",
+  "private": true,
+  "dependencies": {
+    "@deepseek-ai/dsh-settings": "0.3.0-rc.2",
+    "@deepseek-harness-tui/dsh-tui": "^0.21.3",
+    "@huanlin/dsh-plugin-session-delete": "github:lsz-asd/dsh-plugin-session-delete",
+    "@linxin666/dsh-web-all": "^0.4.26",
+    "@wingsky-1/dsh-opencode-usage": "^0.1.9",
+    "dshmarket": "^1.88.3"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-web-app",
+        "dshmarket",
+        "@linxin666/dsh-web-all",
+        "@deepseek-harness-tui/dsh-tui",
+        "@huanlin/dsh-plugin-session-delete",
+        "@wingsky-1/dsh-opencode-usage"
+      ]
+    }
+  }
+}
