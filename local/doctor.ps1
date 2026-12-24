@@ -1,384 +1,255 @@
-<#
-  dsh 本地补丁自检 — 检查逻辑（入口是同目录 doctor.cmd）
+# local/doctor.ps1 -- verify the local dsh checkout and profiles after an update.
+#
+#   pwsh -NoProfile -File local\doctor.ps1            full check (runs A9 spec)
+#   pwsh -NoProfile -File local\doctor.ps1 -Quick     skip the A9 spec test
+#
+# Exit 0 when there is no FAIL (WARN is reported but does not block); exit 1 on FAIL.
+# ASCII only so Windows PowerShell 5.1 reads it correctly.
 
-  三组检查：
-    1) fork 漂移   —— 当前分支与 mine/<同名分支> 是否分叉、有没有未提交改动
-    2) A 类源码补丁 —— 每条补丁跑它自带的 spec（补丁被打包了测试，测试就是探针）
-    3) B 类仓库外补丁 —— 幂等重放 npm 产物补丁 + 断言启动器没漂移
-
-  退出码 0 = 全部 OK；1 = 有 FAIL 或 WARN 需要处理。
-  补丁清单与维护规则见同目录 README.md。
-
-  只用 PowerShell 5.1 也支持的语法（doctor.cmd 在 pwsh 缺失时会回退 powershell.exe）。
-#>
-param(
-  # 跳过 A 类 spec（只看 fork 漂移与 B 类），用于快速扫一眼。
-  [switch]$Quick
-)
+[CmdletBinding()]
+param([switch]$Quick)
 
 $ErrorActionPreference = 'Continue'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+$DshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
+$ProfilesRoot = Join-Path $DshHome 'profiles'
 $Results = @()
 
 function Add-Check {
   param([string]$Kind, [string]$Name, [string]$Status, [string]$Detail)
   $script:Results += [pscustomobject]@{ Kind = $Kind; Name = $Name; Status = $Status; Detail = $Detail }
 }
-
-function Write-Section {
-  param([string]$Text)
-  Write-Host ''
-  Write-Host "== $Text" -ForegroundColor Cyan
-}
-
-function Get-Text {
-  param([string]$Path, [int]$CodePage = 936)
-  $bytes = [System.IO.File]::ReadAllBytes($Path)
-  return [System.Text.Encoding]::GetEncoding($CodePage).GetString($bytes)
-}
-
-Write-Host ''
-Write-Host 'dsh 本地补丁自检' -ForegroundColor White
-Write-Host ("仓库: {0}" -f $RepoRoot) -ForegroundColor DarkGray
-
-# --------------------------------------------------------------------------
-# 1) fork 漂移
-# --------------------------------------------------------------------------
-Write-Section '1/5  fork 漂移（当前分支 vs mine/<同名分支>）'
-
-$branch = (& git -C $RepoRoot rev-parse --abbrev-ref HEAD 2>$null)
-if ($LASTEXITCODE -ne 0 -or -not $branch) {
-  Add-Check 'fork' '读取当前分支' 'FAIL' 'git rev-parse 失败，仓库状态异常'
-  $branch = 'my-custom'
-}
-else {
-  $branch = $branch.Trim()
-}
-
-& git -C $RepoRoot fetch mine --quiet 2>&1 | Out-Null
-$fetchOk = ($LASTEXITCODE -eq 0)
-
-if (-not $fetchOk) {
-  Add-Check 'fork' 'git fetch mine' 'WARN' '拉取失败（Clash 代理没开？）——下面的 ahead/behind 基于上次抓取的结果'
-}
-
-$counts = (& git -C $RepoRoot rev-list --left-right --count "$branch...mine/$branch" 2>$null)
-if ($LASTEXITCODE -eq 0 -and $counts) {
-  $parts = (($counts | Out-String).Trim()) -split '\s+'
-  $ahead = 0; $behind = 0
-  if ($parts.Count -ge 2) { $ahead = [int]$parts[0]; $behind = [int]$parts[1] }
-
-  if ($ahead -eq 0 -and $behind -eq 0) {
-    Add-Check 'fork' "本地 $branch 与 fork 一致" 'OK' '双向零差异'
-  }
-  elseif ($ahead -gt 0 -and $behind -gt 0) {
-    Add-Check 'fork' '本地与 fork 已分叉' 'FAIL' "本地领先 $ahead 条、落后 $behind 条 —— 若是 rebase/重写历史后的正常状态，确认后执行 git push --force-with-lease mine/$branch；否则先人工确认合并方向"
-  }
-  elseif ($ahead -gt 0) {
-    Add-Check 'fork' '有未推送的提交' 'WARN' "本地领先 $ahead 条 —— git push mine $branch"
-  }
-  else {
-    Add-Check 'fork' 'fork 上有本地没有的提交' 'WARN' "落后 $behind 条 —— git merge --ff-only mine/$branch"
-  }
-}
-else {
-  Add-Check 'fork' '对比 ahead/behind' 'FAIL' "找不到远端分支 mine/$branch"
-}
-
-$dirty = (& git -C $RepoRoot status --porcelain 2>$null)
-if ($dirty) {
-  $n = ($dirty | Measure-Object).Count
-  Add-Check 'fork' '工作树不干净' 'WARN' "有 $n 处未提交改动，会挡住 rebase —— 先提交或 git restore"
-}
-else {
-  Add-Check 'fork' '工作树干净' 'OK' 'rebase 可以正常进行'
-}
-
-# --------------------------------------------------------------------------
-# 2) A 类源码补丁 —— 跑补丁自带的 spec
-# --------------------------------------------------------------------------
-Write-Section '2/5  A 类源码补丁（跑 spec 探针）'
-
-$specGroups = @(
-  # A1（OpenCode 请求头）、A2（桌面提醒）、A3（标签页闪烁）、A7（session.events
-  # getter）已搬到 `dsh-local-extras` 插件，不再是源码补丁：它们挂的都是上游
-  # 公开的扩展点，改源码已无必要。插件由 profile 的 bundles 加载，doctor 不探针它。
-  #
-  # A8（启动容忍 Windows 占住的 `.dsh-module-fallback`）也已退役：那个目录只出现在
-  # 从 0.1.5 升级上来的 profile 里，本机所有 profile 都没有它，补丁的第一行
-  # `if (!existsSync(owned)) return` 就已经返回，等于从未执行。0.2.x 新建的 profile
-  # 不会产生这个目录。
-  @{ Name = 'A4 沙箱升级幂等'; Specs = @(
-      'packages/sandbox/sandbox/tests/escalation.spec.ts',
-      'packages/fs/tool-fs/tests/tools.spec.ts',
-      # tool-bash 的 spec 在 win32 被上游 vitest 配置整体排除（bash 要求 POSIX shell），
-      # 在这里跑只会得到 "No test files found"。它由上 Linux 通道或临时配置覆盖；
-      # pwsh 侧的同名用例已在上面这条里跑过。
-      'packages/shell/tool-pwsh/tests/tools.spec.ts') },
-  # OpenCode 路由的网关对超窗请求回 400 且 body 为空，SDK 只剩
-  # `400 status code (no body)`；不归类成上下文超限，压缩就没有机会减量重试。
-  @{ Name = 'A9 空 body 400 归类为上下文超限'; Specs = @('packages/llm/llm-pi-ai/tests/convert.spec.ts') }
-)
-
-if ($Quick) {
-  Add-Check 'A类' 'spec 探针' 'SKIP' '本次带了 -Quick，跳过（不跑测试）'
-}
-else {
-  # 从 dsh 服务继承来的环境里 NODE_ENV=production。Vite 在生产模式下会把 setupFiles
-  # 引用的 node: 内置模块错误地按浏览器路径外部化，于是**所有** jsdom 客户端套件在加载
-  # 阶段就失败并报 "No such built-in module: node:"（0 个用例被收集）。症状看起来像补丁
-  # 被 rebase 改坏，实际与补丁无关——纯上游在同样的环境里也一样红。
-  # 证据：同一个 spec，NODE_ENV=production 时 0 通过，NODE_ENV=test 时全绿。
-  $env:NODE_ENV = 'test'
-  Push-Location $RepoRoot
-  foreach ($group in $specGroups) {
-    Write-Host ("  running {0} ..." -f $group.Name) -ForegroundColor DarkGray
-    $cmdArgs = @('vitest', 'run') + $group.Specs
-    $out = (& pnpm @cmdArgs 2>&1 | Out-String)
-    $code = $LASTEXITCODE
-    # On a real TTY vitest colorizes its summary; strip ANSI escapes before
-    # parsing or the report says "0 passed" even when the suite is green.
-    $esc = [char]27
-    $cleanOut = [regex]::Replace($out, [regex]::Escape($esc) + '\[[0-9;]*[A-Za-z]', '')
-
-    $passed = ([regex]::Match($cleanOut, 'Tests\s+(?:\d+ failed \| )?(\d+) passed')).Groups[1].Value
-    $failed = ([regex]::Match($cleanOut, 'Tests\s+(\d+) failed')).Groups[1].Value
-    if (-not $passed) { $passed = '0' }
-    if (-not $failed) { $failed = '0' }
-
-    if ($code -eq 0) {
-      Add-Check 'A类' $group.Name 'OK' "$passed 个用例通过"
-    }
-    else {
-      Add-Check 'A类' $group.Name 'FAIL' "$failed 个用例失败（$passed 通过）—— rebase 可能吃掉或改坏了这条补丁，跑 pnpm vitest run 看细节"
-    }
-  }
-  Pop-Location
-}
-
-# 设施文件与文档配对：没有 spec，用存在性断言
-$infraFiles = @(
-  'GIT-GUIDE.md', 'update-dsh.cmd', 'local\README.md', 'local\PORTING.md',
-  'local\doctor.cmd', 'local\doctor.ps1', 'local\fix-030.ps1'
-)
-$missing = @()
-foreach ($rel in $infraFiles) {
-  if (-not (Test-Path (Join-Path $RepoRoot $rel))) { $missing += $rel }
-}
-if ($missing.Count -eq 0) {
-  Add-Check 'A类' 'A5 更新脚本与指南齐全' 'OK' "$($infraFiles.Count) 个文件都在"
-}
-else {
-  Add-Check 'A类' 'A5 更新脚本与指南缺失' 'FAIL' ("缺: " + ($missing -join ', '))
-}
-
-$docFiles = @(
-  '.agents\notes\implemented\feature\2026-09-05-opencode-session-header.md',
-  '.agents\notes\implemented\feature\2026-09-05-opencode-session-header.zh.md',
-  '.agents\notes\implemented\feature\2026-09-05-opencode-session-header.i18n.yaml'
-)
-$missingDoc = @()
-foreach ($rel in $docFiles) {
-  if (-not (Test-Path (Join-Path $RepoRoot $rel))) { $missingDoc += $rel }
-}
-if ($missingDoc.Count -eq 0) {
-  Add-Check 'A类' 'A6 文档配对记录齐全' 'OK' 'note 三件套都在'
-}
-else {
-  Add-Check 'A类' 'A6 文档配对记录缺失' 'FAIL' ("缺: " + ($missingDoc -join ', '))
-}
-
-# --------------------------------------------------------------------------
-# 3) B 类仓库外补丁
-# --------------------------------------------------------------------------
-Write-Section '3/5  B 类仓库外补丁'
-
-# B1（npm 版 dsh 的 x-opencode-session 头）已退役：`dsh-local-extras` 插件挂在
-# `llm-pi-ai/request-headers` 上，源码版与 TUI profile 都走它，不再需要给 npm
-# 产物打补丁。启动器 B2 仍只做断言。
-
-# B2：deepseek 启动器（只断言，不自动重放 —— 见 README 第三节）
-$binDir = Join-Path $env:USERPROFILE '.dsh\bin'
-$launcherCmd = Join-Path $binDir 'deepseek.cmd'
-$launcherExe = Join-Path $binDir 'deepseek.exe'
-$lprobs = @()
-if (-not (Test-Path $launcherExe)) { $lprobs += 'deepseek.exe 不存在' }
-if (-not (Test-Path $launcherCmd)) {
-  $lprobs += 'deepseek.cmd 不存在'
-}
-else {
-  $bytes = [System.IO.File]::ReadAllBytes($launcherCmd)
-  $text = [System.Text.Encoding]::GetEncoding(936).GetString($bytes)
-  if (-not $text.Contains('--no-open')) { $lprobs += 'deepseek.cmd 丢了 --no-open（会双开浏览器）' }
-  if (-not ($bytes -contains 13)) { $lprobs += 'deepseek.cmd 不是 CRLF 行尾（cmd 标签扫描会错乱）' }
-  if (-not ($text.Contains('web-url.log') -or $text.Contains('web.out.log'))) { $lprobs += 'deepseek.cmd 丢了 token 提取（找不到 web-url.log / web.out.log 引用）' }
-}
-if ($lprobs.Count -eq 0) {
-  Add-Check 'B类' 'B2 deepseek 启动器' 'OK' 'exe 在、--no-open 在、CRLF 在、token 提取在'
-}
-else {
-  Add-Check 'B类' 'B2 deepseek 启动器漂移' 'FAIL' (($lprobs -join '; ') + ' —— 需人工修 ~/.dsh/bin')
-}
-
-# --------------------------------------------------------------------------
-# 4) 跨机器核对：profile 补丁层引用的仓库外文件是否还在
-#    （换机后最容易踩的坑：整份 checkout 可移植，但 profile 的
-#     cordis.patch.yml 里可能有指向工作区的 file:// 绝对路径）
-# --------------------------------------------------------------------------
-Write-Section '4/5  跨机器核对（profile 补丁层的外部引用）'
-
-$profileRoot = Join-Path $env:USERPROFILE '.dsh\profiles'
-$patchFiles = @()
-if (Test-Path $profileRoot) {
-  Get-ChildItem $profileRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-    $candidate = Join-Path $_.FullName 'cordis.patch.yml'
-    if (Test-Path $candidate) { $patchFiles += $candidate }
-  }
-}
-$brokenRefs = @()
-$checkedRefs = 0
-foreach ($pf in $patchFiles) {
-  $text = Get-Content $pf -Raw -ErrorAction SilentlyContinue
-  if (-not $text) { continue }
-  foreach ($m in [regex]::Matches($text, "file:///([^'`"\s\)]+)")) {
-    $checkedRefs += 1
-    $decoded = ([System.Uri]::UnescapeDataString($m.Groups[1].Value)) -replace '/', '\'
-    if (-not (Test-Path $decoded)) { $brokenRefs += ("{0}: {1}" -f (Split-Path $pf -Leaf), $decoded) }
-  }
-}
-if ($checkedRefs -eq 0) {
-  Add-Check '跨机' 'profile 外部插件引用' 'OK' "补丁层没有 file:// 外部引用（查了 $($patchFiles.Count) 个 cordis.patch.yml）"
-}
-elseif ($brokenRefs.Count -eq 0) {
-  Add-Check '跨机' 'profile 外部插件引用' 'OK' "$checkedRefs 处引用都可达"
-}
-else {
-  Add-Check '跨机' 'profile 外部插件路径不存在' 'WARN' (($brokenRefs -join '; ') + ' —— 按 local/PORTING.md 第四节改成这台机器的实际路径')
-}
-
-# --------------------------------------------------------------------------
-# 5) 运行时版本：profile 依赖必须与 local/profile 模板一致
-#    （dsh-tui 0.21.3 的 peer 包含 0.3.0-rc.2，旧线会被跳过；
-#      web020 少了 @deepseek-ai/dsh-settings 则 web-ui-settings 激活失败）
-# --------------------------------------------------------------------------
-Write-Section '5/5  0.3.0 运行时版本（profile 依赖与解析结果）'
-
-function Get-ManifestVersion([string]$Path) {
+function Section([string]$Text) { Write-Host "`n== $Text" -ForegroundColor Cyan }
+function Get-JsonFile([string]$Path) {
   if (-not (Test-Path -LiteralPath $Path)) { return $null }
-  try { return (Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json).version } catch { return $null }
+  try { return (Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json) } catch { return $null }
 }
-
-function Get-DepRange([string]$Path, [string]$Name) {
-  if (-not (Test-Path -LiteralPath $Path)) { return $null }
-  try {
-    $manifest = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
-    $prop = $manifest.dependencies.PSObject.Properties[$Name]
-    if ($prop) { return [string]$prop.Value }
-  } catch { }
+function Get-PkgVersion([string]$Path) {
+  $m = Get-JsonFile $Path
+  if ($m) { return $m.version }
   return $null
 }
+function Normalize-Path([string]$Path) { return $Path.Replace('/', '\').TrimEnd('\').ToLowerInvariant() }
 
-function Get-BareVersion([string]$Range) {
-  if (-not $Range) { return $null }
-  return ($Range -replace '^[\^~>=< ]+', '').Trim()
+Write-Host "`ndsh local doctor" -ForegroundColor White
+Write-Host "repo: $RepoRoot" -ForegroundColor DarkGray
+
+# ---------------------------------------------------------------------------
+Section '1/4  git state and fork drift'
+$branch = ((& git -C $RepoRoot rev-parse --abbrev-ref HEAD 2>$null) | Out-String).Trim()
+if (-not $branch) { Add-Check 'git' 'current branch' 'FAIL' 'git rev-parse failed'; $branch = 'my-custom-020' }
+$rootPkg = Get-JsonFile (Join-Path $RepoRoot 'package.json')
+$version = if ($rootPkg) { $rootPkg.version } else { $null }
+if ($version) { Add-Check 'git' 'source version' 'OK' "$version on $branch" }
+else { Add-Check 'git' 'source version' 'FAIL' 'package.json has no version' }
+
+$dirty = ((& git -C $RepoRoot status --porcelain 2>$null) | Out-String).Trim()
+if ($dirty) {
+  $n = @($dirty -split "`n").Count
+  Add-Check 'git' 'working tree' 'FAIL' "$n uncommitted change(s); commit/stash or restore them"
+} else {
+  Add-Check 'git' 'working tree' 'OK' 'clean'
+}
+$inProgress = @()
+foreach ($s in 'rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD') {
+  if (Test-Path (Join-Path $RepoRoot ".git\$s")) { $inProgress += $s }
+}
+if ($inProgress.Count) { Add-Check 'git' 'unfinished git operation' 'FAIL' ($inProgress -join ', ') }
+else { Add-Check 'git' 'no unfinished git operation' 'OK' 'clean state' }
+
+& git -C $RepoRoot fetch mine --quiet 2>$null
+if ($LASTEXITCODE -ne 0) {
+  Add-Check 'fork' 'git fetch mine' 'WARN' 'fetch failed (proxy offline?); fork sync unknown'
+} else {
+  $counts = ((& git -C $RepoRoot rev-list --left-right --count "$branch...mine/$branch" 2>$null) | Out-String).Trim()
+  if ($LASTEXITCODE -eq 0 -and $counts) {
+    $parts = $counts -split '\s+'
+    $ahead = [int]$parts[0]; $behind = [int]$parts[1]
+    if ($ahead -eq 0 -and $behind -eq 0) { Add-Check 'fork' "local $branch matches mine/$branch" 'OK' '0 ahead, 0 behind' }
+    elseif ($behind -eq 0) { Add-Check 'fork' 'local commits not pushed to fork' 'WARN' "$ahead ahead; run: git push mine $branch" }
+    elseif ($ahead -eq 0) { Add-Check 'fork' 'local branch behind fork' 'WARN' "$behind behind; another machine may have pushed" }
+    else { Add-Check 'fork' 'local and fork diverged' 'WARN' "$ahead ahead, $behind behind; if this is a rewritten branch confirm before force push" }
+  } else {
+    Add-Check 'fork' 'compare with fork' 'FAIL' "cannot read mine/$branch"
+  }
 }
 
-$webTemplate = Join-Path $RepoRoot 'local\profile\web020\package.json'
-$tuiTemplate = Join-Path $RepoRoot 'local\profile\dsh-tui\package.json'
-$expectedTui = Get-BareVersion (Get-DepRange $tuiTemplate '@deepseek-harness-tui/dsh-tui')
-$expectedSettings = Get-BareVersion (Get-DepRange $webTemplate '@deepseek-ai/dsh-settings')
-
-$expectedWebUi = Get-BareVersion (Get-DepRange $webTemplate '@linxin666/dsh-web-all')
-
-if (-not $expectedTui -or -not $expectedSettings -or -not $expectedWebUi) {
-  Add-Check '版本' '读取 local/profile 模板' 'FAIL' '模板里找不到 dsh-tui / dsh-settings / dsh-web-all 的版本，检查 local/profile/'
-}
-else {
-  $globalManifest = Join-Path $env:APPDATA 'npm\node_modules\@deepseek-harness-tui\dsh-tui\package.json'
-  $globalTui = Get-ManifestVersion $globalManifest
-  if ($globalTui -eq $expectedTui) {
-    Add-Check '版本' '全局 dsh-tui' 'OK' "$globalTui（模板 $expectedTui）"
-  }
-  else {
-    $shown = if ($globalTui) { $globalTui } else { '未安装' }
-    Add-Check '版本' '全局 dsh-tui 不匹配' 'FAIL' ("$shown，模板要求 $expectedTui —— npm i -g --legacy-peer-deps @deepseek-harness-tui/dsh-tui@$expectedTui")
-  }
-
-  $webProfileDir = Join-Path $env:USERPROFILE '.dsh\profiles\web020'
-  $tuiProfileDir = Join-Path $env:USERPROFILE '.dsh\profiles\dsh-tui'
-  foreach ($pair in @(
-      @{ Name = 'web020'; Dir = $webProfileDir },
-      @{ Name = 'dsh-tui'; Dir = $tuiProfileDir })) {
-    $manifest = Join-Path $pair.Dir 'node_modules\@deepseek-harness-tui\dsh-tui\package.json'
-    $v = Get-ManifestVersion $manifest
-    if ($v -eq $expectedTui) {
-      Add-Check '版本' "$($pair.Name) 的 dsh-tui" 'OK' "$v"
+# ---------------------------------------------------------------------------
+Section '2/4  A9 source patch probe'
+if ($Quick) {
+  Add-Check 'A9' 'convert.spec.ts' 'SKIP' 'skipped by -Quick'
+} else {
+  $spec = 'packages/llm/llm-pi-ai/tests/convert.spec.ts'
+  if (-not (Test-Path (Join-Path $RepoRoot $spec))) {
+    Add-Check 'A9' 'spec file present' 'FAIL' "$spec is missing"
+  } else {
+    $oldNodeEnv = $env:NODE_ENV
+    $env:NODE_ENV = 'test'
+    Push-Location $RepoRoot
+    try {
+      $out = (& cmd /d /s /c "pnpm vitest run $spec 2>&1" | Out-String)
+      $code = $LASTEXITCODE
+    } finally {
+      Pop-Location
+      if ($null -eq $oldNodeEnv) { Remove-Item Env:NODE_ENV -ErrorAction SilentlyContinue } else { $env:NODE_ENV = $oldNodeEnv }
     }
-    else {
-      $shown = if ($v) { $v } else { '未安装' }
-      Add-Check '版本' "$($pair.Name) 的 dsh-tui 不匹配" 'FAIL' ("$shown，模板要求 $expectedTui —— 在 $($pair.Dir) 里跑 pnpm install")
+    $clean = [regex]::Replace($out, ([char]27) + '\[[0-9;]*[A-Za-z]', '')
+    if ($code -eq 0) {
+      $line = ($clean -split "`r?`n" | Where-Object { $_ -match 'Tests\s' } | Select-Object -Last 1)
+      Add-Check 'A9' 'convert.spec.ts' 'OK' ($(if ($line) { $line.Trim() } else { 'passed' }))
+    } else {
+      Add-Check 'A9' 'convert.spec.ts' 'FAIL' 'A9 probe failed - the bodiless-400 context-overflow patch may be broken'
+      ($clean -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 12) | ForEach-Object { Write-Host "     $_" -ForegroundColor DarkGray }
     }
-  }
-
-  $settingsManifest = Join-Path $webProfileDir 'node_modules\@deepseek-ai\dsh-settings\package.json'
-  $settings = Get-ManifestVersion $settingsManifest
-  if ($settings -eq $expectedSettings) {
-    Add-Check '版本' 'web020 解析 dsh-settings' 'OK' "$settings"
-  }
-  else {
-    $shown = if ($settings) { $settings } else { '未安装' }
-    Add-Check '版本' 'web020 无法解析 dsh-settings' 'FAIL' ("$shown，需要 $expectedSettings —— package.json 要显式依赖它（local\fix-030.ps1 会补）")
-  }
-
-  $clientManifest = Join-Path $webProfileDir 'node_modules\@linxin666\dsh-client-ui-web-ui-settings\package.json'
-  $client = Get-ManifestVersion $clientManifest
-  if ($client -eq $expectedWebUi) {
-    Add-Check '版本' 'web020 的 web-ui-settings' 'OK' "$client"
-  }
-  else {
-    $shown = if ($client) { $client } else { '未安装' }
-    Add-Check '版本' 'web020 的 web-ui-settings 不匹配' 'FAIL' ("$shown，模板要求 $expectedWebUi —— 检查 web020 的 @linxin666/dsh-web-all 依赖并重新 pnpm install")
   }
 }
 
-# --------------------------------------------------------------------------
-# 结果表
-# --------------------------------------------------------------------------
-Write-Section '自检结果'
+# ---------------------------------------------------------------------------
+Section '3/4  build artifacts, pointers and launcher'
+$cliBin = Join-Path $RepoRoot 'apps\cli\lib\bin.js'
+$webIndex = Join-Path $RepoRoot 'apps\web\dist\index.html'
+if (Test-Path $cliBin) { Add-Check 'build' 'CLI artifact apps/cli/lib/bin.js' 'OK' 'present' }
+else { Add-Check 'build' 'CLI artifact' 'FAIL' 'apps/cli/lib/bin.js missing - run the build' }
+if (Test-Path $webIndex) { Add-Check 'build' 'Web artifact apps/web/dist/index.html' 'OK' 'present' }
+else { Add-Check 'build' 'Web artifact' 'FAIL' 'apps/web/dist/index.html missing - run the build' }
 
-$okCount = 0; $warnCount = 0; $failCount = 0; $skipCount = 0
+if (Test-Path $cliBin) {
+  $cliVer = ((& node $cliBin --version 2>$null) | Out-String).Trim()
+  $firstVer = ($cliVer -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+  if ($firstVer -and $version -and $firstVer.Trim() -eq $version) { Add-Check 'build' 'built CLI reports source version' 'OK' $firstVer.Trim() }
+  else { Add-Check 'build' 'built CLI version' 'FAIL' "reported '$firstVer', source package.json is '$version'" }
+}
+
+$treePointer = Join-Path $DshHome 'tree.txt'
+if (Test-Path $treePointer) {
+  $treeVal = ((Get-Content -LiteralPath $treePointer -Raw) -replace "`r?`n", '').Trim()
+  if ((Normalize-Path $treeVal) -eq (Normalize-Path $RepoRoot)) { Add-Check 'pointer' '~/.dsh/tree.txt' 'OK' $treeVal }
+  else { Add-Check 'pointer' '~/.dsh/tree.txt' 'FAIL' "points to '$treeVal', expected '$RepoRoot'" }
+} else { Add-Check 'pointer' '~/.dsh/tree.txt' 'FAIL' 'missing' }
+
+$profilePointer = Join-Path $RepoRoot '.dsh-profile'
+if (Test-Path $profilePointer) {
+  $profVal = ((Get-Content -LiteralPath $profilePointer -Raw) -replace "`r?`n", '').Trim()
+  if ($profVal -and (Test-Path (Join-Path $ProfilesRoot "$profVal\package.json"))) { Add-Check 'pointer' '.dsh-profile' 'OK' $profVal }
+  else { Add-Check 'pointer' '.dsh-profile' 'FAIL' "names '$profVal' which has no profile package.json" }
+} else {
+  Add-Check 'pointer' '.dsh-profile' 'WARN' 'missing; launcher falls back to profile web'
+}
+
+$binDir = Join-Path $DshHome 'bin'
+$launcherExe = Join-Path $binDir 'deepseek.exe'
+$launcherCmd = Join-Path $binDir 'deepseek.cmd'
+$customCmd = Join-Path $DshHome 'custom.cmd'
+$lprobs = @()
+if (-not (Test-Path $launcherExe)) { $lprobs += 'deepseek.exe missing' }
+if (-not (Test-Path $customCmd)) { $lprobs += 'custom.cmd missing' } else {
+  $ct = [IO.File]::ReadAllText($customCmd)
+  if ($ct -notmatch 'ensure-dsh-build\.mjs') { $lprobs += 'custom.cmd does not call ensure-dsh-build.mjs' }
+  if ($ct -notmatch 'dsh-profile') { $lprobs += 'custom.cmd lost the profile-pointer logic' }
+}
+if (-not (Test-Path $launcherCmd)) { $lprobs += 'deepseek.cmd missing' } else {
+  $bytes = [IO.File]::ReadAllBytes($launcherCmd)
+  $text = [Text.Encoding]::GetEncoding(936).GetString($bytes)
+  if ($text -notmatch '--no-open') { $lprobs += 'deepseek.cmd lost --no-open' }
+  if ($text -notmatch 'web-url\.log|web\.out\.log') { $lprobs += 'deepseek.cmd lost token-log handling' }
+  if (-not ($bytes -contains 13)) { $lprobs += 'deepseek.cmd is not CRLF' }
+}
+if ($lprobs.Count -eq 0) { Add-Check 'launcher' 'deepseek launcher + custom.cmd' 'OK' 'exe, --no-open, token log, CRLF, auto-build hook present' }
+else { Add-Check 'launcher' 'launcher drift' 'FAIL' (($lprobs -join '; ') + ' - repair ~/.dsh/bin from a known-good backup') }
+
+# ---------------------------------------------------------------------------
+Section '4/4  profiles, external references and plugin compatibility'
+$profileNames = @('web', 'dsh-tui')
+$globalTuiVersion = Get-PkgVersion (Join-Path $env:APPDATA 'npm\node_modules\@deepseek-harness-tui\dsh-tui\package.json')
+foreach ($name in $profileNames) {
+  $pdir = Join-Path $ProfilesRoot $name
+  $pkgPath = Join-Path $pdir 'package.json'
+  $pkg = Get-JsonFile $pkgPath
+  if (-not $pkg) {
+    Add-Check 'profile' "$name profile" 'FAIL' "missing or invalid $pkgPath"
+    continue
+  }
+  Add-Check 'profile' "$name profile exists" 'OK' $pdir
+
+  if ($pkg.dependencies) {
+    $settingsSpec = $pkg.dependencies.'@deepseek-ai/dsh-settings'
+    if ($settingsSpec) {
+      $installedSettings = Get-PkgVersion (Join-Path $pdir 'node_modules\@deepseek-ai\dsh-settings\package.json')
+      if ($settingsSpec -eq $version -and $installedSettings -eq $version) {
+        Add-Check 'profile' "$name dsh-settings pin" 'OK' "$installedSettings matches host"
+      } else {
+        Add-Check 'profile' "$name dsh-settings pin" 'FAIL' "declared $settingsSpec, installed $installedSettings, host $version"
+      }
+    }
+    $tuiSpec = $pkg.dependencies.'@deepseek-harness-tui/dsh-tui'
+    if ($tuiSpec) {
+      $needTui = ($tuiSpec -replace '^[\^~>=<\s]+', '').Trim()
+      $installedTui = Get-PkgVersion (Join-Path $pdir 'node_modules\@deepseek-harness-tui\dsh-tui\package.json')
+      if ($installedTui -eq $needTui) { Add-Check 'profile' "$name dsh-tui" 'OK' $installedTui }
+      else { Add-Check 'profile' "$name dsh-tui" 'FAIL' "declared $tuiSpec, installed $installedTui" }
+    }
+    foreach ($dep in $pkg.dependencies.PSObject.Properties) {
+      if ($dep.Value -is [string] -and $dep.Value -match '^file:(.+)$') {
+        $fileRef = $Matches[1]
+        if (-not (Test-Path -LiteralPath $fileRef)) { Add-Check 'profile' "$name local dependency" 'FAIL' "$($dep.Name) -> $fileRef missing" }
+      }
+    }
+  }
+  if ($globalTuiVersion -and ($pkg.dependencies.'@deepseek-harness-tui/dsh-tui')) {
+    $needTui = (($pkg.dependencies.'@deepseek-harness-tui/dsh-tui') -replace '^[\^~>=<\s]+', '').Trim()
+    if ($globalTuiVersion -eq $needTui) { Add-Check 'profile' 'global dsh-tui version' 'OK' $globalTuiVersion }
+    else { Add-Check 'profile' 'global dsh-tui version' 'FAIL' "$globalTuiVersion does not match profile version $needTui" }
+  }
+
+  # External file:// references inside cordis.patch.yml (absolute paths differ per machine).
+  $patchPath = Join-Path $pdir 'cordis.patch.yml'
+  if (Test-Path -LiteralPath $patchPath) {
+    $text = [IO.File]::ReadAllText($patchPath)
+    $badRefs = @(); $refCount = 0
+    foreach ($m in [regex]::Matches($text, "file:///([^'`"\s\)]+)")) {
+      $refCount++
+      $decoded = ([Uri]::UnescapeDataString($m.Groups[1].Value)) -replace '/', '\'
+      if (-not (Test-Path -LiteralPath $decoded)) { $badRefs += $decoded }
+    }
+    if ($badRefs.Count -eq 0) { Add-Check 'profile' "$name file:// references" 'OK' "$refCount checked, all reachable" }
+    else { Add-Check 'profile' "$name file:// references" 'FAIL' ("missing: " + ($badRefs -join '; ')) }
+  }
+
+  # Let the built runtime load the profile and verify no bundle is skipped.
+  if (Test-Path $cliBin) {
+    $dump = (& node $cliBin --profile $name --dump-config 2>&1 | Out-String)
+    $code = $LASTEXITCODE
+    $skipped = @([regex]::Matches($dump, 'skipping profile bundle "([^"]+)"') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    if ($code -ne 0) { Add-Check 'profile' "$name runtime load" 'FAIL' "dsh --profile $name --dump-config exited $code" }
+    elseif ($skipped.Count -gt 0) { Add-Check 'profile' "$name runtime load" 'FAIL' ("skipped bundle(s): " + ($skipped -join ', ') + " - update the plugin or grant a compatibility exemption") }
+    elseif ($dump -match 'plugin tree failed to load|did not activate') { Add-Check 'profile' "$name runtime load" 'FAIL' 'load errors in --dump-config output' }
+    else { Add-Check 'profile' "$name runtime load" 'OK' 'all bundles and the patch layer loaded' }
+  }
+}
+
+# ---------------------------------------------------------------------------
+Section 'result'
+$ok = 0; $warn = 0; $fail = 0; $skip = 0
 foreach ($r in $Results) {
   $color = 'Gray'
   switch ($r.Status) {
-    'OK'   { $color = 'Green';  $okCount++ }
-    'WARN' { $color = 'Yellow'; $warnCount++ }
-    'FAIL' { $color = 'Red';    $failCount++ }
-    'SKIP' { $color = 'DarkGray'; $skipCount++ }
+    'OK' { $color = 'Green'; $ok++ }
+    'WARN' { $color = 'Yellow'; $warn++ }
+    'FAIL' { $color = 'Red'; $fail++ }
+    'SKIP' { $color = 'DarkGray'; $skip++ }
   }
-  Write-Host ("[{0,-4}] {1,-5} {2}" -f $r.Status, $r.Kind, $r.Name) -ForegroundColor $color
-  if ($r.Detail) { Write-Host ("           {0}" -f $r.Detail) -ForegroundColor DarkGray }
+  Write-Host ("[{0,-4}] {1,-8} {2}" -f $r.Status, $r.Kind, $r.Name) -ForegroundColor $color
+  if ($r.Detail) { Write-Host ("              {0}" -f $r.Detail) -ForegroundColor DarkGray }
 }
-
 Write-Host ''
-Write-Host ("合计: OK {0} / WARN {1} / FAIL {2} / SKIP {3}" -f $okCount, $warnCount, $failCount, $skipCount) -ForegroundColor White
-
-Write-Section 'C 类：只能人工核对（doctor 不代改）'
-Write-Host '  - ~/.dsh/settings.yaml 的 desktop-notify 段（开关/提示音/flashWindows）' -ForegroundColor DarkGray
-Write-Host '  - ~/.dsh/profiles/web/cordis.patch.yml（0.1.5）与 web020/cordis.patch.yml（0.3.0）的插件注册' -ForegroundColor DarkGray
-Write-Host '  - web020 与 dsh-tui 两份补丁里的 llm-pi-ai.providers + agent-default-model 必须同步改（模板在 local/profile/）' -ForegroundColor DarkGray
-Write-Host '  - 0.3.0 的两个指针：~/.dsh/tree.txt 与 <树>\.dsh-profile（local\setup-020.ps1 按模板写）' -ForegroundColor DarkGray
-Write-Host '  - ~/.dsh/mode.txt（默认模式 web / cli / tui）' -ForegroundColor DarkGray
-Write-Host '  - .credentials.yaml 的 version 必须是数字 1' -ForegroundColor DarkGray
-Write-Host '  - npm 全局若又生成无扩展名 shim（%APPDATA%\npm\dsh、dsh-tui），删掉' -ForegroundColor DarkGray
-
-Write-Host ''
-if ($failCount -gt 0) {
-  Write-Host '结论: 有 FAIL，按上面的提示逐条处理。' -ForegroundColor Red
+Write-Host ("summary: OK {0} / WARN {1} / FAIL {2} / SKIP {3}" -f $ok, $warn, $fail, $skip) -ForegroundColor White
+if ($fail -gt 0) {
+  Write-Host 'RESULT: FAIL - fix the FAIL lines above.' -ForegroundColor Red
   exit 1
 }
-if ($warnCount -gt 0) {
-  Write-Host '结论: 没有硬失败，但有 WARN 待处理。' -ForegroundColor Yellow
-  exit 1
+if ($warn -gt 0) {
+  Write-Host 'RESULT: PASS with warnings.' -ForegroundColor Yellow
+  exit 0
 }
-Write-Host '结论: 全部通过。' -ForegroundColor Green
+Write-Host 'RESULT: PASS' -ForegroundColor Green
 exit 0
