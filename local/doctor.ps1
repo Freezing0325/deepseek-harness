@@ -1,7 +1,7 @@
 # local/doctor.ps1 -- verify the local dsh checkout and profiles after an update.
 #
-#   pwsh -NoProfile -File local\doctor.ps1            full check (runs A9 spec)
-#   pwsh -NoProfile -File local\doctor.ps1 -Quick     skip the A9 spec test
+#   pwsh -NoProfile -File local\doctor.ps1            full check
+#   pwsh -NoProfile -File local\doctor.ps1 -Quick     skip the fork fetch (offline/quick)
 #
 # Exit 0 when there is no FAIL (WARN is reported but does not block); exit 1 on FAIL.
 # ASCII only so Windows PowerShell 5.1 reads it correctly.
@@ -35,7 +35,7 @@ Write-Host "`ndsh local doctor" -ForegroundColor White
 Write-Host "repo: $RepoRoot" -ForegroundColor DarkGray
 
 # ---------------------------------------------------------------------------
-Section '1/4  git state and fork drift'
+Section '1/3  git state, official source line and fork drift'
 $branch = ((& git -C $RepoRoot rev-parse --abbrev-ref HEAD 2>$null) | Out-String).Trim()
 if (-not $branch) { Add-Check 'git' 'current branch' 'FAIL' 'git rev-parse failed'; $branch = 'my-custom-020' }
 $rootPkg = Get-JsonFile (Join-Path $RepoRoot 'package.json')
@@ -57,55 +57,41 @@ foreach ($s in 'rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD')
 if ($inProgress.Count) { Add-Check 'git' 'unfinished git operation' 'FAIL' ($inProgress -join ', ') }
 else { Add-Check 'git' 'no unfinished git operation' 'OK' 'clean state' }
 
-& git -C $RepoRoot fetch mine --quiet 2>$null
-if ($LASTEXITCODE -ne 0) {
-  Add-Check 'fork' 'git fetch mine' 'WARN' 'fetch failed (proxy offline?); fork sync unknown'
-} else {
-  $counts = ((& git -C $RepoRoot rev-list --left-right --count "$branch...mine/$branch" 2>$null) | Out-String).Trim()
-  if ($LASTEXITCODE -eq 0 -and $counts) {
-    $parts = $counts -split '\s+'
-    $ahead = [int]$parts[0]; $behind = [int]$parts[1]
-    if ($ahead -eq 0 -and $behind -eq 0) { Add-Check 'fork' "local $branch matches mine/$branch" 'OK' '0 ahead, 0 behind' }
-    elseif ($behind -eq 0) { Add-Check 'fork' 'local commits not pushed to fork' 'WARN' "$ahead ahead; run: git push mine $branch" }
-    elseif ($ahead -eq 0) { Add-Check 'fork' 'local branch behind fork' 'WARN' "$behind behind; another machine may have pushed" }
-    else { Add-Check 'fork' 'local and fork diverged' 'WARN' "$ahead ahead, $behind behind; if this is a rewritten branch confirm before force push" }
+$base = ((& git -C $RepoRoot merge-base origin/master HEAD 2>$null) | Out-String).Trim()
+if ($base) {
+  $sourceChanges = @(& git -C $RepoRoot diff --name-only "$base..HEAD" -- packages apps vendor 2>$null | Where-Object { $_.Trim() })
+  if ($sourceChanges.Count -eq 0) {
+    Add-Check 'git' 'source line' 'OK' "official upstream $base plus local tools/docs only (no packages/apps/vendor patches)"
   } else {
-    Add-Check 'fork' 'compare with fork' 'FAIL' "cannot read mine/$branch"
+    Add-Check 'git' 'local source changes' 'WARN' (($sourceChanges | Select-Object -First 6) -join ', ') + ' - A9 is archived; keep source patches out unless intentionally testing one'
   }
+} else {
+  Add-Check 'git' 'official source base' 'FAIL' 'cannot find merge-base origin/master HEAD'
 }
 
-# ---------------------------------------------------------------------------
-Section '2/4  A9 source patch probe'
 if ($Quick) {
-  Add-Check 'A9' 'convert.spec.ts' 'SKIP' 'skipped by -Quick'
+  Add-Check 'fork' 'fork drift' 'SKIP' 'skipped by -Quick'
 } else {
-  $spec = 'packages/llm/llm-pi-ai/tests/convert.spec.ts'
-  if (-not (Test-Path (Join-Path $RepoRoot $spec))) {
-    Add-Check 'A9' 'spec file present' 'FAIL' "$spec is missing"
+  & git -C $RepoRoot fetch mine --quiet 2>$null
+  if ($LASTEXITCODE -ne 0) {
+    Add-Check 'fork' 'git fetch mine' 'WARN' 'fetch failed (proxy offline?); fork sync unknown'
   } else {
-    $oldNodeEnv = $env:NODE_ENV
-    $env:NODE_ENV = 'test'
-    Push-Location $RepoRoot
-    try {
-      $out = (& cmd /d /s /c "pnpm vitest run $spec 2>&1" | Out-String)
-      $code = $LASTEXITCODE
-    } finally {
-      Pop-Location
-      if ($null -eq $oldNodeEnv) { Remove-Item Env:NODE_ENV -ErrorAction SilentlyContinue } else { $env:NODE_ENV = $oldNodeEnv }
-    }
-    $clean = [regex]::Replace($out, ([char]27) + '\[[0-9;]*[A-Za-z]', '')
-    if ($code -eq 0) {
-      $line = ($clean -split "`r?`n" | Where-Object { $_ -match 'Tests\s' } | Select-Object -Last 1)
-      Add-Check 'A9' 'convert.spec.ts' 'OK' ($(if ($line) { $line.Trim() } else { 'passed' }))
+    $counts = ((& git -C $RepoRoot rev-list --left-right --count "$branch...mine/$branch" 2>$null) | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0 -and $counts) {
+      $parts = $counts -split '\s+'
+      $ahead = [int]$parts[0]; $behind = [int]$parts[1]
+      if ($ahead -eq 0 -and $behind -eq 0) { Add-Check 'fork' "local $branch matches mine/$branch" 'OK' '0 ahead, 0 behind' }
+      elseif ($behind -eq 0) { Add-Check 'fork' 'local commits not pushed to fork' 'WARN' "$ahead ahead; run: git push mine $branch" }
+      elseif ($ahead -eq 0) { Add-Check 'fork' 'local branch behind fork' 'WARN' "$behind behind; another machine may have pushed" }
+      else { Add-Check 'fork' 'local and fork diverged' 'WARN' "$ahead ahead, $behind behind; if this is a rewritten branch confirm before force push" }
     } else {
-      Add-Check 'A9' 'convert.spec.ts' 'FAIL' 'A9 probe failed - the bodiless-400 context-overflow patch may be broken'
-      ($clean -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 12) | ForEach-Object { Write-Host "     $_" -ForegroundColor DarkGray }
+      Add-Check 'fork' 'compare with fork' 'FAIL' "cannot read mine/$branch"
     }
   }
 }
 
 # ---------------------------------------------------------------------------
-Section '3/4  build artifacts, pointers and launcher'
+Section '2/3  build artifacts, pointers and launcher'
 $cliBin = Join-Path $RepoRoot 'apps\cli\lib\bin.js'
 $webIndex = Join-Path $RepoRoot 'apps\web\dist\index.html'
 if (Test-Path $cliBin) { Add-Check 'build' 'CLI artifact apps/cli/lib/bin.js' 'OK' 'present' }
@@ -158,7 +144,7 @@ if ($lprobs.Count -eq 0) { Add-Check 'launcher' 'deepseek launcher + custom.cmd'
 else { Add-Check 'launcher' 'launcher drift' 'FAIL' (($lprobs -join '; ') + ' - repair ~/.dsh/bin from a known-good backup') }
 
 # ---------------------------------------------------------------------------
-Section '4/4  profiles, external references and plugin compatibility'
+Section '3/3  profiles, external references and plugin compatibility'
 $profileNames = @('web', 'dsh-tui')
 $globalTuiVersion = Get-PkgVersion (Join-Path $env:APPDATA 'npm\node_modules\@deepseek-harness-tui\dsh-tui\package.json')
 foreach ($name in $profileNames) {

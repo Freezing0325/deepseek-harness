@@ -1,8 +1,8 @@
 # 在另一台电脑上同步 dsh 更新
 
-前提：那台机器已有本仓库检出（`D:\Code\deepseek-harness`，分支 `my-custom-020`）、Node/pnpm 满足要求、有 `~/.dsh` 配置与启动器。仓库外资产的核对见 `local/PORTING.md`。
+前提：那台机器已有本仓库检出（`D:\Code\deepseek-harness`，分支 `my-custom-020`）、Node/pnpm 满足要求、有 `~/.dsh` 配置与启动器。仓库外资产核对见 `local/PORTING.md`。
 
-## 推荐流程（在外部终端 / PowerShell，不要在 dsh 会话里）
+## 推荐流程（外部终端 / PowerShell，不要在 dsh 会话里）
 
 1. 确认没有未提交改动，并备份本地提交：
 
@@ -20,15 +20,15 @@ git checkout my-custom-020
 git reset --hard mine/my-custom-020
 ```
 
-⚠️ 若 `git log --oneline mine/my-custom-020..HEAD` 非空，说明那台还有未推送的提交：先不要 reset，把那几条记下来或告诉助手，由这边合并后再同步。
+⚠️ 若 `git log --oneline mine/my-custom-020..HEAD` 非空，说明那台还有未推送的提交：先不要 reset，把那几条记下来或告诉助手，由这边确认后再同步。
 
 3. 跑一键脚本完成本机侧（安装依赖、构建、同步 profile 并重启）：
 
 ```powershell
-.\update-dsh.cmd -AllowIncompatiblePlugins -Yes
+.\update-dsh.cmd -Yes
 ```
 
-它检测到源码已在目标版本，会跳过 rebase，直接做 root install/build、profile `dsh-settings` 版本同步与安装、兼容豁免、doctor、按需推送，最后新开 dsh 窗口。首次升级到 rc.4 同样需要 `-AllowIncompatiblePlugins`（TUI 0.21.3 的 peer 只声明到 rc.2）。
+它检测到源码已在目标版本，会跳过 rebase，直接做 root install/build、profile `dsh-settings` 版本同步与安装、自动处理不兼容插件、doctor、按需推送，最后新开 dsh 窗口。不再需要 `-AllowIncompatiblePlugins`。
 
 ## 如果另一台机器还没配好
 
@@ -36,4 +36,4 @@ git reset --hard mine/my-custom-020
 
 ## 验收
 
-脚本最后应输出 `RESULT: PASS`（允许 fork 尚未同步的 WARN 由脚本推送后消除）。重启后在 TUI 里发一条消息确认模型路由正常；Web 模式用 `deepseek web` 验证。
+脚本最后应输出 `RESULT: PASS`。重启后在 TUI 里发一条消息确认模型路由正常；Web 模式用 `deepseek web` 验证。

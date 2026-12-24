@@ -39,7 +39,7 @@ git remote add mine  https://github.com/Freezing0325/deepseek-harness.git  # 已
 
 ```powershell
 cd D:\Code\deepseek-harness
-.\update-dsh.cmd -AllowIncompatiblePlugins -Yes
+.\update-dsh.cmd -Yes
 ```
 
 脚本会安装依赖、把 profile 的 `dsh-settings` 钉到目标版本、重装 profile 插件、体检并重启。

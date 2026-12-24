@@ -10,8 +10,12 @@
 #   update-dsh.cmd -Check                  # only show target and current state
 #   update-dsh.cmd -Channel next           # use npm dist-tag next
 #   update-dsh.cmd -Version 0.3.0-rc.5     # exact version
-#   update-dsh.cmd -AllowIncompatiblePlugins
 #   update-dsh.cmd -NoPush -NoRestart
+#
+# Plugin policy: optional third-party bundles that reject the target runtime
+# are disabled in their profile automatically (backup kept, notice printed).
+# The TUI interface bundle itself cannot be disabled without removing the UI,
+# so it is tried with an exact-version compatibility exemption and reported.
 #
 # ASCII only on purpose: Windows PowerShell 5.1 must not misread UTF-8 as GBK.
 
@@ -22,6 +26,7 @@ param(
   [string]$Version = '',
   [switch]$Check,
   [switch]$Yes,
+  # Accepted for old command lines; automatic plugin handling is now the default.
   [switch]$AllowIncompatiblePlugins,
   [switch]$NoPush,
   [switch]$NoRestart
@@ -304,7 +309,12 @@ function Get-IncompatibleBundles([string]$TargetVersion) {
         }
       }
       if ($unmet.Count -gt 0) {
-        $issues += [pscustomobject]@{ Profile = $dir.Name; Key = "$($bm.name)@$($bm.version)"; Unmet = ($unmet -join '; ') }
+        $issues += [pscustomobject]@{
+          Profile = $dir.Name
+          Bundle = [string]$bm.name
+          Key = "$($bm.name)@$($bm.version)"
+          Unmet = @($unmet)
+        }
       }
     }
   }
@@ -312,20 +322,20 @@ function Get-IncompatibleBundles([string]$TargetVersion) {
 }
 
 $incompat = @(Get-IncompatibleBundles -TargetVersion $Version)
+$tuiBundle = '@deepseek-harness-tui/dsh-tui'
 if ($incompat.Count -gt 0) {
-  Note 'the target runtime does not satisfy these external profile bundles:'
+  Note 'plugin compatibility check against the target runtime:'
   foreach ($i in $incompat) {
     Write-Host "     $($i.Profile): $($i.Key)"
-    $shown = @($i.Unmet -split ', ' | Select-Object -First 4) -join ', '
-    $total = @($i.Unmet -split ', ').Count
+    $shown = @($i.Unmet | Select-Object -First 4) -join ', '
+    $total = @($i.Unmet).Count
     if ($total -gt 4) { $shown += " (+$($total - 4) more)" }
     Write-Host "       unmet peer(s): $shown" -ForegroundColor DarkGray
-  }
-  if (-not $AllowIncompatiblePlugins) {
-    if ($Check) { Warn 'target has incompatible profile bundles - a real update needs -AllowIncompatiblePlugins (exact-version risk exemption) or newer plugins' }
-    else { Fail 'Refusing to upgrade with incompatible profile bundles. Update the plugins first, or rerun with -AllowIncompatiblePlugins (exact-version risk exemption).' }
-  } else {
-    Warn 'continuing with -AllowIncompatiblePlugins: exact-version exemptions will be written'
+    if ($i.Bundle -eq $tuiBundle) {
+      Warn "$($i.Key) is the TUI interface itself - it cannot be disabled and still show a UI; will try it with an exact-version compatibility exemption"
+    } else {
+      Warn "$($i.Key) will be disabled automatically in profile $($i.Profile) (backup kept)"
+    }
   }
 } else {
   Ok 'all external profile bundles accept target runtime'
@@ -429,7 +439,7 @@ try {
     Ok 'old artifacts cleaned'
 
     Get-Process esbuild -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Say 'building dsh (pnpm run build - about 10 minutes)'
+    Say 'building dsh (pnpm run build - can take tens of minutes)'
     & cmd /d /s /c "pnpm run build"
     if ($LASTEXITCODE -ne 0) {
       Fail "pnpm run build failed. Restore with: git reset --hard $backupName, then rerun the old deepseek launcher; see logs above."
@@ -489,6 +499,21 @@ function Add-CompatibilityExemption([string]$ProfileDir, [string]$Key, [string]$
   else { Ok "exemption already present: $Key @ $RuntimeVersion" }
 }
 
+function Disable-IncompatibleBundle([string]$ProfileDir, [string]$ProfileName, [string]$BundleName, [string]$BundleKey, [string]$RuntimeVersion, [string]$Reason) {
+  $pkgPath = Join-Path $ProfileDir 'package.json'
+  $manifest = Get-Content -LiteralPath $pkgPath -Raw | ConvertFrom-Json
+  $bundles = @($manifest.dsh.profile.bundles)
+  if ($bundles -notcontains $BundleName) { return $false }
+  $remaining = @($bundles | Where-Object { $_ -ne $BundleName })
+  $manifest.dsh.profile.bundles = $remaining
+  $json = ($manifest | ConvertTo-Json -Depth 100) + "`n"
+  if (-not (Write-TextWithBackup $pkgPath $json 'plugin-disabled')) { return $false }
+  $line = "$(Get-Date -Format o) profile=$ProfileName bundle=$BundleKey runtime=$RuntimeVersion reason=$Reason"
+  Add-Content -LiteralPath (Join-Path $DshHome 'plugin-autodisable.log') -Value $line -Encoding UTF8
+  Warn "DISABLED plugin $BundleKey in profile $ProfileName because it does not accept dsh $RuntimeVersion; backup kept, see ~/.dsh/plugin-autodisable.log"
+  return $true
+}
+
 Say 'updating profiles and installing profile dependencies'
 foreach ($dir in $profileDirs) {
   $pkgPath = Join-Path $dir.FullName 'package.json'
@@ -508,8 +533,13 @@ foreach ($dir in $profileDirs) {
       if (Write-TextWithBackup $wsPath $ws2 'profile') { Ok "updated dsh-settings release-age entry in $($dir.Name)/pnpm-workspace.yaml" }
     }
   }
-  foreach ($issue in @($incompat | Where-Object { $_.Profile -eq $dir.Name } | Select-Object -ExpandProperty Key -Unique)) {
-    Add-CompatibilityExemption -ProfileDir $dir.FullName -Key $issue -RuntimeVersion $Version
+  foreach ($issue in @($incompat | Where-Object { $_.Profile -eq $dir.Name })) {
+    if ($issue.Bundle -eq $tuiBundle) {
+      Add-CompatibilityExemption -ProfileDir $dir.FullName -Key $issue.Key -RuntimeVersion $Version
+      Note "trying TUI interface plugin $($issue.Key) on dsh $Version (exact-version exemption; if the new TUI window fails, use deepseek web or ask to roll back)"
+    } else {
+      [void](Disable-IncompatibleBundle -ProfileDir $dir.FullName -ProfileName $dir.Name -BundleName $issue.Bundle -BundleKey $issue.Key -RuntimeVersion $Version -Reason 'peer-or-engine-range')
+    }
   }
 }
 
